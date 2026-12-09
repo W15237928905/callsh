@@ -69,6 +69,40 @@ The same syntax applies to strings, boolean settings, and arguments that a
 traditional CLI would supply by position. Parameter names are written in
 full. Quotes keep a string together within the value part of `key=value`.
 
+## Architecture
+
+```text
+Command Input
+    |
+    v
+Parser
+    |
+    v
+Schema & Validation
+    |
+    v
+Dispatcher
+    |
+    v
+Operation Function
+```
+
+The shell core in `callsh.py` parses and validates commands, then invokes
+the Python function registered for the action path. The `file` namespace
+maps to `callsh_file.py`, with `file.copy` registered as `callsh_file.copy`
+and `file.list` as `callsh_file.list`.
+
+For example, `file.copy source=a.txt destination=b.txt force=true` becomes
+this keyword-only function call after validation converts `true` to `True`.
+
+```python
+callsh_file.copy(source="a.txt", destination="b.txt", force=True)
+```
+
+The operation functions implement the filesystem behavior and can be imported
+and called directly from Python. Their keyword-only signatures enforce named
+arguments in Python as well.
+
 ## Comparison with Traditional CLI
 
 These examples show commands with similar intent.

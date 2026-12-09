@@ -59,6 +59,38 @@ action.path key=value key=value
 字符串、布尔值，以及传统命令行按位置传入的值，都使用这一形式。参数名完整写出，
 双引号让带空格的字符串作为 `key=value` 中的一个值来解析。
 
+## 架构
+
+```text
+Command Input
+    |
+    v
+Parser
+    |
+    v
+Schema & Validation
+    |
+    v
+Dispatcher
+    |
+    v
+Operation Function
+```
+
+`callsh.py` 中的 Shell 核心负责解析和校验命令，再根据操作路径调用已注册的 Python 函数。
+`file` 命名空间对应 `callsh_file.py`，其中 `file.copy` 映射到 `callsh_file.copy`，
+`file.list` 映射到 `callsh_file.list`。
+
+例如，`file.copy source=a.txt destination=b.txt force=true` 经过校验后，
+`true` 被转换为 `True`，命名参数作为 Python 关键字参数传入函数。
+
+```python
+callsh_file.copy(source="a.txt", destination="b.txt", force=True)
+```
+
+文件系统操作由这两个函数实现，可以在 Python 中直接导入并调用。
+函数签名只接受关键字参数，因此直接调用时也必须写出参数名。
+
 ## 与传统命令行的比较
 
 下面的命令表达了相近的操作意图。

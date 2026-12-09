@@ -1,10 +1,13 @@
 import io
+import subprocess
+import sys
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from unittest.mock import patch
 
+import callsh_file
 from callsh import OPERATIONS, CallshError, execute, parse, validate
 
 
@@ -19,6 +22,12 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(first, second)
         self.assertEqual(
             first, {"source": "a.txt", "destination": "b.txt", "force": False}
+        )
+
+    def test_action_paths_map_to_operation_functions(self):
+        registered = {path: operation.handler for path, operation in OPERATIONS.items()}
+        self.assertEqual(
+            registered, {"file.copy": callsh_file.copy, "file.list": callsh_file.list}
         )
 
     def test_action_paths_and_string_values(self):
@@ -74,6 +83,33 @@ class CommandTests(unittest.TestCase):
 
 
 class FileTests(unittest.TestCase):
+    def test_operation_functions_can_be_called_directly(self):
+        with TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            source = root / "source.txt"
+            destination = root / "destination.txt"
+            source.write_bytes(b"contents")
+            (root / "nested").mkdir()
+            (root / "nested" / "child.txt").touch()
+
+            callsh_file.copy(source=str(source), destination=str(destination))
+            self.assertEqual(destination.read_bytes(), b"contents")
+            with self.assertRaisesRegex(callsh_file.FileOperationError, "already exists"):
+                callsh_file.copy(source=str(source), destination=str(destination))
+
+            output = io.StringIO()
+            with redirect_stdout(output):
+                callsh_file.list(path=str(root))
+            self.assertEqual(
+                output.getvalue().splitlines(), ["destination.txt", "nested", "source.txt"]
+            )
+
+    def test_operation_functions_reject_positional_arguments(self):
+        with self.assertRaises(TypeError):
+            callsh_file.copy("source.txt", "destination.txt")
+        with self.assertRaises(TypeError):
+            callsh_file.list(".")
+
     def test_copy_and_overwrite_protection(self):
         with TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -107,7 +143,7 @@ class FileTests(unittest.TestCase):
                 staged.write_bytes(b"partial")
                 raise OSError("write failed")
 
-            with patch("callsh.shutil.copyfile", side_effect=fail_after_writing):
+            with patch("callsh_file.shutil.copyfile", side_effect=fail_after_writing):
                 with self.assertRaisesRegex(OSError, "write failed"):
                     execute(
                         f'file.copy source="{source.as_posix()}" '
@@ -133,6 +169,34 @@ class FileTests(unittest.TestCase):
                     with redirect_stdout(output):
                         execute(command + suffix)
                     self.assertEqual(output.getvalue().splitlines(), expected)
+
+
+class ReplTests(unittest.TestCase):
+    def test_errors_do_not_end_the_session_and_eof_exits(self):
+        script = Path(__file__).resolve().with_name("callsh.py")
+        with TemporaryDirectory() as temporary_directory:
+            (Path(temporary_directory) / "sample.txt").touch()
+            result = subprocess.run(
+                [sys.executable, str(script)],
+                cwd=temporary_directory,
+                input='file.list path=. recursive=yes\nfile.list path=""\nfile.list path=.\n',
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+
+        self.assertEqual(
+            result.stdout,
+            "Callsh — An experimental function-oriented shell\n"
+            "callsh> callsh> callsh> sample.txt\n"
+            "callsh> \n",
+        )
+        self.assertEqual(
+            result.stderr,
+            "error: argument 'recursive' must be true or false\n"
+            "error: path must be a non-empty directory path\n",
+        )
 
 
 if __name__ == "__main__":

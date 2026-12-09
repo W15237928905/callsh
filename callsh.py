@@ -1,14 +1,11 @@
 """A small, function-oriented command-line experiment."""
 
-import os
 import re
-import shutil
-import stat
 import sys
 from dataclasses import dataclass
-from pathlib import Path
-from tempfile import TemporaryDirectory
 from typing import Callable
+
+import callsh_file
 
 
 class CallshError(ValueError):
@@ -88,62 +85,6 @@ def validate(
     return values
 
 
-def copy_file(source: str, destination: str, force: bool) -> None:
-    if not source or not destination:
-        raise CallshError("source and destination must be non-empty file paths")
-
-    source_path = Path(source)
-    destination_path = Path(destination)
-    exists_message = (
-        f"destination already exists: {destination!r}. Use force=true to replace it."
-    )
-    if not force and os.path.lexists(destination_path):
-        raise CallshError(exists_message)
-
-    source_stat = source_path.stat()
-    if not stat.S_ISREG(source_stat.st_mode):
-        raise CallshError(f"source is not a regular file: {source!r}")
-
-    if force:
-        try:
-            destination_stat = destination_path.stat()
-        except FileNotFoundError:
-            pass
-        else:
-            if os.path.samestat(source_stat, destination_stat):
-                raise CallshError("source and destination refer to the same file")
-
-    # Stage in the destination directory so publication stays on one filesystem.
-    with TemporaryDirectory(dir=destination_path.parent) as temporary_directory:
-        staged = Path(temporary_directory) / "copy"
-        shutil.copyfile(source_path, staged)
-        if force:
-            staged.replace(destination_path)
-        else:
-            try:
-                os.link(staged, destination_path)
-            except FileExistsError:
-                raise CallshError(exists_message) from None
-
-
-def raise_walk_error(error: OSError) -> None:
-    raise error
-
-
-def list_files(path: str, recursive: bool) -> None:
-    if not path:
-        raise CallshError("path must be a non-empty directory path")
-
-    directory = Path(path)
-    for root, directories, files in os.walk(directory, onerror=raise_walk_error):
-        relative_root = Path(root).relative_to(directory)
-        for name in sorted(directories + files):
-            print(relative_root / name)
-        if not recursive:
-            break
-        directories.sort()
-
-
 @dataclass(frozen=True)
 class Operation:
     parameters: dict[str, Parameter]
@@ -157,11 +98,11 @@ OPERATIONS = {
             "destination": Parameter(str),
             "force": Parameter(bool, default=False),
         },
-        copy_file,
+        callsh_file.copy,
     ),
     "file.list": Operation(
         {"path": Parameter(str), "recursive": Parameter(bool, default=False)},
-        list_files,
+        callsh_file.list,
     ),
 }
 
@@ -171,7 +112,11 @@ def execute(line: str) -> None:
     if action not in OPERATIONS:
         raise CallshError(f"unknown action {action!r}")
     operation = OPERATIONS[action]
-    operation.handler(**validate(operation.parameters, arguments))
+    values = validate(operation.parameters, arguments)
+    try:
+        operation.handler(**values)
+    except callsh_file.FileOperationError as error:
+        raise CallshError(str(error)) from None
 
 
 def main() -> None:
