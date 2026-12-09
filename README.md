@@ -1,5 +1,7 @@
 # Callsh — Rethinking Command-Line Syntax
 
+[Chinese](README-zh.md)
+
 **Commands are calls, not strings of flags.**
 
 Callsh is a proof of concept for command-line syntax. Its interactive shell has
