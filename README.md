@@ -4,8 +4,8 @@
 
 **Commands are calls, not strings of flags.**
 
-Callsh is a proof of concept for command-line syntax. Its interactive shell has
-two operations, `file.copy` and `file.list`, to demonstrate the design.
+Callsh is a proof of concept for command-line syntax. The interactive shell
+supports `file.copy`, `file.list`, and `process.run`.
 
 ## Why Callsh?
 
@@ -74,18 +74,21 @@ full. Quotes keep a string together within the value part of `key=value`.
 ## Architecture
 
 ```text
-operations.toml        Python Operation Functions
-       |                          |
-       v                          v
- Registry Loader        Signature Introspection
-       |                          |
-       +------------+-------------+
-                    |
-                    v
-           Operation Registry
-                    |
-                    v
-              Shell Core
+                  Callsh Core
+                       |
+               Operation Registry
+                       |
+              handler(**arguments)
+                       |
+             +---------+---------+
+             |                   |
+       callsh_file.py     callsh_process.py
+             |                   |
+      Native Operations    External Process
+             |                   |
+             +---------+---------+
+                       |
+                    Terminal
 ```
 
 `operations.toml` is the trusted local **function exposure manifest**.
@@ -96,6 +99,7 @@ The shell can invoke the functions explicitly exposed here.
 [operations]
 "file.copy" = "callsh_file.copy"
 "file.list" = "callsh_file.list"
+"process.run" = "callsh_process.run"
 ```
 
 On startup, Callsh loads the manifest and inspects each registered signature.
@@ -110,11 +114,14 @@ this keyword-only function call after validation converts `true` to `True`.
 callsh_file.copy(source="a.txt", destination="b.txt", force=True)
 ```
 
-The shell core parses, validates, and dispatches commands. The operation
-functions implement the filesystem behavior and can be called directly from
-Python. To add an operation, define a function and add its manifest entry. To
-change an operation's parameters, update its signature and implementation.
-Both changes take effect on restart with the same shell core.
+The shell core parses, validates, and invokes registered functions. Each function
+owns its behavior. For example, `file.list` prints paths directly and `process.run`
+lets the child process handle its own input and output. Both use the same
+`key=value` syntax and dispatch mechanism.
+
+To add an operation, define a function and add its manifest entry. To change
+an operation's parameters, update its signature and implementation. Both changes
+take effect on restart with the same shell core.
 
 ## Comparison with Traditional CLI
 
@@ -179,13 +186,56 @@ destination parent directory must already exist.
 `file.list` includes hidden entries. Recursive listing skips traversal into
 symbolic links to subdirectories.
 
+## External Program Execution
+
+`process.run` executes an external program in the foreground. The required
+`program` string is an executable path or a name found on `PATH`. The optional
+`args` string is a JSON array of strings and defaults to `[]`. Use Callsh's
+double quotes for the whole value and escape the inner JSON quotes as `\"`.
+The operation decodes the array and passes its elements in order, with
+`shell=False`.
+
+```text
+process.run program=git args="[\"status\"]"
+process.run program=ls args="[\"-l\",\"-a\"]"
+process.run program=python args="[\"--version\"]"
+```
+
+The child inherits Callsh's stdin, stdout, stderr, environment, and working
+directory. Callsh waits for the child to exit. Nonzero status codes are
+reported when the prompt resumes. Foreground programs handle Ctrl+C according
+to their own behavior. Interactive programs use the same call.
+For example, if Python is installed as `python`, you can start its interpreter
+and return to Callsh with `exit()`.
+
+```text
+callsh> process.run program=python
+>>> print("Hello Callsh")
+Hello Callsh
+>>> exit()
+callsh>
+```
+
+The same Callsh syntax can invoke a native operation or pass arguments to an
+existing tool, as in these two ways to copy a file.
+
+```text
+file.copy source=a.txt destination=b.txt force=true
+process.run program=cp args="[\"-f\",\"a.txt\",\"b.txt\"]"
+```
+
+Bash implements `export`, `cd`, and `alias` as shell built-ins. They act within
+that shell, while `process.run` expects an executable. Even when a child shell
+changes its environment or directory, the changes stay within that child
+process and its descendants.
+
 ## Non-goals
 
 Callsh has the scope of a syntax experiment. Production shell features and
 compatibility with existing shells are outside that scope.
 
-- External program execution, pipelines, and input or output redirection
-- Environment variable and glob expansion
-- Scripting, control flow, background jobs, and process management
+- Pipelines, input or output redirection, and output capture
+- Environment and working-directory management, variable and glob expansion
+- Scripting, control flow, background jobs, terminal job control, and full signal handling
 - Plugins, autocompletion, and a structured type system
 - Directory copying and preservation of file metadata

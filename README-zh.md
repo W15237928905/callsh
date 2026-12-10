@@ -4,8 +4,8 @@
 
 **把命令写成函数调用。**
 
-Callsh 是一个命令行语法的概念验证。交互式 Shell 提供 `file.copy` 和
-`file.list` 两个操作，用来展示这套设计。
+Callsh 是一个命令行语法的概念验证。交互式 Shell 提供 `file.copy`、`file.list`
+和 `process.run` 三个操作。
 
 ## 为什么要做 Callsh？
 
@@ -62,18 +62,21 @@ action.path key=value key=value
 ## 架构
 
 ```text
-operations.toml        Python Operation Functions
-       |                          |
-       v                          v
- Registry Loader        Signature Introspection
-       |                          |
-       +------------+-------------+
-                    |
-                    v
-           Operation Registry
-                    |
-                    v
-              Shell Core
+                  Callsh Core
+                       |
+               Operation Registry
+                       |
+              handler(**arguments)
+                       |
+             +---------+---------+
+             |                   |
+       callsh_file.py     callsh_process.py
+             |                   |
+      Native Operations    External Process
+             |                   |
+             +---------+---------+
+                       |
+                    Terminal
 ```
 
 `operations.toml` 是受信任的本地**函数暴露清单**。每条声明将一个 Callsh 操作路径映射到
@@ -83,6 +86,7 @@ operations.toml        Python Operation Functions
 [operations]
 "file.copy" = "callsh_file.copy"
 "file.list" = "callsh_file.list"
+"process.run" = "callsh_process.run"
 ```
 
 Callsh 在启动时读取清单并内省各个已注册函数的签名。函数签名是参数名、类型和默认值的
@@ -96,7 +100,10 @@ Callsh 在启动时读取清单并内省各个已注册函数的签名。函数�
 callsh_file.copy(source="a.txt", destination="b.txt", force=True)
 ```
 
-Shell 核心负责解析、校验和分发命令。文件系统操作由各函数实现，也可以从 Python 中直接调用。
+Shell 核心负责解析、校验并调用已注册的函数。各函数负责自身的行为。
+例如，`file.list` 直接打印路径，`process.run` 由子进程自行处理输入输出。
+两者使用相同的 `key=value` 语法和分发机制。
+
 新增操作时，定义函数并添加清单条目。修改参数时，更新函数签名及对应实现。
 两种变更都在重新启动后生效，Shell 核心沿用原有的调用机制。
 
@@ -157,12 +164,48 @@ file.copy source=-draft.txt destination="draft=backup.txt"
 
 `file.list` 会列出隐藏条目。递归列出时，指向子目录的符号链接也会作为条目显示，遍历到链接本身为止。
 
+## 外部程序执行
+
+`process.run` 在前台执行外部程序。必填字符串参数 `program` 是可执行文件路径，或能在
+`PATH` 中找到的程序名。可选字符串参数 `args` 是一个 JSON 字符串数组，默认值为 `[]`。
+用 Callsh 的双引号包住整个值，并把 JSON 内部的双引号写作 `\"`。
+操作解析数组后，按顺序传入每个元素，并使用 `shell=False` 启动程序。
+
+```text
+process.run program=git args="[\"status\"]"
+process.run program=ls args="[\"-l\",\"-a\"]"
+process.run program=python args="[\"--version\"]"
+```
+
+子进程继承 Callsh 的标准输入、标准输出、标准错误、环境变量和当前工作目录。
+Callsh 等待子进程退出，返回提示符时会报告非零退出状态。前台程序按自身行为处理 Ctrl+C。
+交互式程序也采用相同的调用方式。
+例如，如果已安装的 Python 程序名为 `python`，可以启动解释器，再用 `exit()` 返回 Callsh。
+
+```text
+callsh> process.run program=python
+>>> print("Hello Callsh")
+Hello Callsh
+>>> exit()
+callsh>
+```
+
+原生操作和外部程序都使用同一套 Callsh 语法。下面是复制文件的两种调用方式。
+
+```text
+file.copy source=a.txt destination=b.txt force=true
+process.run program=cp args="[\"-f\",\"a.txt\",\"b.txt\"]"
+```
+
+Bash 的 `export`、`cd` 和 `alias` 是在 Bash 自身进程中生效的内置命令。
+`process.run` 接受可执行程序。即使子 Shell 修改了环境变量或工作目录，变更也只在该子进程及其后代中生效。
+
 ## 非目标
 
 Callsh 的范围限于命令行语法实验。生产级 Shell 的功能和与现有 Shell 的兼容性均超出这一范围。
 
-- 外部程序执行、管道、输入输出重定向
-- 环境变量展开和通配符展开
-- 脚本、控制流、后台任务和进程管理
+- 管道、输入输出重定向和输出捕获
+- 环境变量和工作目录管理、变量展开和通配符展开
+- 脚本、控制流、后台任务、终端任务控制和完整信号处理
 - 插件、自动补全和结构化类型系统
 - 目录复制和文件元数据保留

@@ -1,4 +1,7 @@
 import io
+import json
+import os
+import signal
 import subprocess
 import sys
 import unittest
@@ -9,6 +12,7 @@ from types import ModuleType
 from unittest.mock import patch
 
 import callsh_file
+import callsh_process
 from callsh import (
     OPERATIONS,
     CallshError,
@@ -36,7 +40,12 @@ class CommandTests(unittest.TestCase):
     def test_action_paths_map_to_operation_functions(self):
         registered = {path: operation.handler for path, operation in OPERATIONS.items()}
         self.assertEqual(
-            registered, {"file.copy": callsh_file.copy, "file.list": callsh_file.list}
+            registered,
+            {
+                "file.copy": callsh_file.copy,
+                "file.list": callsh_file.list,
+                "process.run": callsh_process.run,
+            },
         )
 
     def test_action_paths_and_string_values(self):
@@ -343,6 +352,66 @@ class FileTests(unittest.TestCase):
                     self.assertEqual(output.getvalue().splitlines(), expected)
 
 
+class ProcessTests(unittest.TestCase):
+    def test_process_schema_is_inferred_from_signature(self):
+        self.assertEqual(
+            OPERATIONS["process.run"].parameters,
+            {"program": Parameter(str), "args": Parameter(str, default="[]")},
+        )
+        with self.assertRaisesRegex(CallshError, "missing required argument 'program'"):
+            execute("process.run")
+
+    def test_runs_program_without_arguments_by_default(self):
+        with patch("callsh_process.subprocess.run") as child:
+            self.assertIsNone(execute("process.run program=example"))
+        child.assert_called_once_with(["example"], shell=False, check=True)
+
+    def test_preserves_arguments_and_inherits_process_context(self):
+        argv = ["--flag", "two words", "name=value", 'say "hello"', r"a\b", ""]
+        command = f"process.run program=example args={json.dumps(json.dumps(argv))}"
+        with patch("callsh_process.subprocess.run") as child:
+            execute(command)
+        child.assert_called_once_with(["example", *argv], shell=False, check=True)
+
+    def test_rejects_invalid_inputs_without_starting_child(self):
+        with patch("callsh_process.subprocess.run") as child:
+            with self.assertRaisesRegex(CallshError, "program must be a non-empty"):
+                execute('process.run program=""')
+            for args, message in [
+                ("[", "could not parse args as JSON"),
+                ("{}", "args must be a JSON array of strings"),
+                ('"arg"', "args must be a JSON array of strings"),
+                ('["arg", 1]', "args must be a JSON array of strings"),
+            ]:
+                with self.subTest(args=args), self.assertRaisesRegex(CallshError, message):
+                    execute(f"process.run program=example args={json.dumps(args)}")
+        child.assert_not_called()
+
+    def test_bare_program_names_are_not_executed(self):
+        with patch("callsh_process.subprocess.run") as child:
+            for command in ("python", "git status", "ls -la"):
+                with self.subTest(command=command), self.assertRaises(CallshError):
+                    execute(command)
+        child.assert_not_called()
+
+    def test_reports_launch_failures_and_interruptions(self):
+        previous_handler = signal.getsignal(signal.SIGINT)
+        for error, message in [
+            (FileNotFoundError(), "program not found: 'example'"),
+            (PermissionError(), "permission denied executing program 'example'"),
+            (
+                OSError("invalid executable"),
+                "could not start program 'example': invalid executable",
+            ),
+            (KeyboardInterrupt(), "program 'example' interrupted"),
+        ]:
+            with self.subTest(error=type(error).__name__):
+                with patch("callsh_process.subprocess.run", side_effect=error):
+                    with self.assertRaisesRegex(CallshError, message):
+                        execute("process.run program=example")
+                self.assertIs(signal.getsignal(signal.SIGINT), previous_handler)
+
+
 class ReplTests(unittest.TestCase):
     def test_errors_do_not_end_the_session_and_eof_exits(self):
         script = Path(__file__).resolve().with_name("callsh.py")
@@ -371,6 +440,44 @@ class ReplTests(unittest.TestCase):
             result.stderr,
             "error: argument 'recursive' must be true or false\n"
             "error: path must be a non-empty directory path\n",
+        )
+
+    def test_child_output_and_nonzero_status_return_to_repl(self):
+        script = Path(__file__).resolve().with_name("callsh.py")
+        program = json.dumps(sys.executable, ensure_ascii=False)
+        code = (
+            "import os, sys\n"
+            "from pathlib import Path\n"
+            "print(os.environ['CALLSH_TEST_CHILD_MESSAGE'])\n"
+            "print(Path('marker.txt').read_text(encoding='utf-8'), file=sys.stderr)\n"
+            "sys.exit(7)\n"
+        )
+        args = json.dumps(json.dumps(["-c", code]))
+        with TemporaryDirectory() as temporary_directory:
+            (Path(temporary_directory) / "marker.txt").write_text(
+                "child stderr", encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, str(script)],
+                cwd=temporary_directory,
+                env={**os.environ, "CALLSH_TEST_CHILD_MESSAGE": "child stdout"},
+                input=f"process.run program={program} args={args}\nfile.list path=.\n",
+                capture_output=True,
+                text=True,
+                check=True,
+                timeout=10,
+            )
+
+        self.assertEqual(
+            result.stdout,
+            "Callsh — An experimental function-oriented shell\n"
+            "callsh> child stdout\n"
+            "callsh> marker.txt\n"
+            "callsh> \n",
+        )
+        self.assertEqual(
+            result.stderr,
+            f"child stderr\nerror: program {sys.executable!r} returned status 7\n",
         )
 
     def test_invalid_manifest_is_reported_before_the_repl_starts(self):
