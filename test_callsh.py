@@ -5,10 +5,19 @@ import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from types import ModuleType
 from unittest.mock import patch
 
 import callsh_file
-from callsh import OPERATIONS, CallshError, execute, parse, validate
+from callsh import (
+    OPERATIONS,
+    CallshError,
+    Parameter,
+    execute,
+    load_operations,
+    parse,
+    validate,
+)
 
 
 class CommandTests(unittest.TestCase):
@@ -80,6 +89,169 @@ class CommandTests(unittest.TestCase):
             with self.subTest(arguments=arguments):
                 with self.assertRaisesRegex(CallshError, "expected a named argument"):
                     parse(f"file.list {arguments}")
+
+
+class RegistrationTests(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.manifest = Path(directory.name) / "operations.toml"
+        self.module = ModuleType("callsh_test_operations")
+        modules = patch.dict(sys.modules, {self.module.__name__: self.module})
+        modules.start()
+        self.addCleanup(modules.stop)
+
+    def load(self, entries):
+        self.manifest.write_text(f"[operations]\n{entries}\n", encoding="utf-8")
+        return load_operations(self.manifest)
+
+    def test_file_operation_schemas_are_inferred_from_signatures(self):
+        self.assertEqual(
+            OPERATIONS["file.copy"].parameters,
+            {
+                "source": Parameter(str),
+                "destination": Parameter(str),
+                "force": Parameter(bool, default=False),
+            },
+        )
+        self.assertEqual(
+            OPERATIONS["file.list"].parameters,
+            {"path": Parameter(str), "recursive": Parameter(bool, default=False)},
+        )
+
+    def test_exposes_only_functions_in_the_manifest(self):
+        def echo(*, message: "str", loud: "bool" = False):
+            print(message.upper() if loud else message)
+
+        self.module.echo = echo
+        self.module.hidden = echo
+        operations = self.load('"example.echo" = "callsh_test_operations.echo"')
+        self.assertIs(operations["example.echo"].handler, echo)
+
+        output = io.StringIO()
+        with patch("callsh.OPERATIONS", operations), redirect_stdout(output):
+            execute('example.echo message="hello world" loud=true')
+            with self.assertRaisesRegex(CallshError, "missing required argument 'message'"):
+                execute("example.echo")
+            with self.assertRaisesRegex(CallshError, "unknown action 'example.hidden'"):
+                execute("example.hidden message=hello")
+        self.assertEqual(output.getvalue(), "HELLO WORLD\n")
+
+    def test_new_registry_infers_an_updated_signature(self):
+        def original(*, message: str):
+            print(message)
+
+        def revised(*, message: str, loud: bool = True, prefix: str = ""):
+            print(prefix + (message.upper() if loud else message))
+
+        self.module.echo = original
+        before = self.load('"example.echo" = "callsh_test_operations.echo"')
+        self.module.echo = revised
+        after = load_operations(self.manifest)
+
+        self.assertEqual(before["example.echo"].parameters, {"message": Parameter(str)})
+        self.assertEqual(
+            after["example.echo"].parameters,
+            {
+                "message": Parameter(str),
+                "loud": Parameter(bool, default=True),
+                "prefix": Parameter(str, default=""),
+            },
+        )
+        output = io.StringIO()
+        with patch("callsh.OPERATIONS", after), redirect_stdout(output):
+            execute("example.echo message=hello")
+            execute("example.echo message=hello prefix=tag: loud=false")
+        self.assertEqual(output.getvalue(), "HELLO\ntag:hello\n")
+
+    def test_rejects_invalid_manifests(self):
+        with self.assertRaisesRegex(CallshError, "could not load operation manifest"):
+            load_operations(self.manifest)
+        for text, message in [
+            ("[operations", "could not load operation manifest"),
+            ("operations = []", r"expected an \[operations\] table"),
+        ]:
+            with self.subTest(text=text):
+                self.manifest.write_text(text, encoding="utf-8")
+                with self.assertRaisesRegex(CallshError, message):
+                    load_operations(self.manifest)
+
+    def test_rejects_invalid_action_paths_and_function_targets(self):
+        self.module.builtin = len
+        for entry, message in [
+            ('"example..echo" = "callsh_test_operations.echo"', "invalid action path"),
+            ('"example.echo" = 1', "invalid function path"),
+            ('"example.echo" = "echo"', "invalid function path"),
+            ('"example.echo" = ".echo"', "invalid function path"),
+            ('"example.echo" = "callsh_test_operations.echo()"', "invalid function path"),
+            (
+                '"example.echo" = "callsh_nonexistent_module.echo"',
+                "could not import module",
+            ),
+            (
+                '"example.echo" = "callsh_test_operations.missing"',
+                "function .* was not found",
+            ),
+            (
+                '"example.echo" = "callsh_test_operations.builtin"',
+                "must be a synchronous, non-generator Python function",
+            ),
+        ]:
+            with self.subTest(entry=entry):
+                with self.assertRaisesRegex(CallshError, message):
+                    self.load(entry)
+
+    def test_rejects_unsupported_parameter_signatures(self):
+        def positional_only(value: str, /):
+            pass
+
+        def positional(value: str):
+            pass
+
+        def varargs(*values: str):
+            pass
+
+        def kwargs(**values: str):
+            pass
+
+        def unicode_name(*, café: str):
+            pass
+
+        def untyped(*, value):
+            pass
+
+        def integer(*, value: int):
+            pass
+
+        def union(*, value: str | bool):
+            pass
+
+        def generic(*, value: list[str]):
+            pass
+
+        def invalid_default(*, value: bool = 1):
+            pass
+
+        async def coroutine(*, value: str):
+            pass
+
+        for handler, message in [
+            (positional_only, "must be keyword-only"),
+            (positional, "must be keyword-only"),
+            (varargs, "must be keyword-only"),
+            (kwargs, "must be keyword-only"),
+            (unicode_name, "invalid parameter name"),
+            (untyped, "needs a type annotation"),
+            (integer, "unsupported type"),
+            (union, "unsupported type"),
+            (generic, "unsupported type"),
+            (invalid_default, "default for parameter 'value' must be bool"),
+            (coroutine, "must be a synchronous, non-generator Python function"),
+        ]:
+            with self.subTest(handler=handler.__name__):
+                self.module.echo = handler
+                with self.assertRaisesRegex(CallshError, message):
+                    self.load('"example.echo" = "callsh_test_operations.echo"')
 
 
 class FileTests(unittest.TestCase):
@@ -175,11 +347,14 @@ class ReplTests(unittest.TestCase):
     def test_errors_do_not_end_the_session_and_eof_exits(self):
         script = Path(__file__).resolve().with_name("callsh.py")
         with TemporaryDirectory() as temporary_directory:
-            (Path(temporary_directory) / "sample.txt").touch()
+            working_directory = Path(temporary_directory)
+            (working_directory / "operations.toml").write_text("[invalid", encoding="utf-8")
+            (working_directory / "listing").mkdir()
+            (working_directory / "listing" / "sample.txt").touch()
             result = subprocess.run(
                 [sys.executable, str(script)],
                 cwd=temporary_directory,
-                input='file.list path=. recursive=yes\nfile.list path=""\nfile.list path=.\n',
+                input='file.list path=. recursive=yes\nfile.list path=""\nfile.list path=listing\n',
                 capture_output=True,
                 text=True,
                 check=True,
@@ -197,6 +372,29 @@ class ReplTests(unittest.TestCase):
             "error: argument 'recursive' must be true or false\n"
             "error: path must be a non-empty directory path\n",
         )
+
+    def test_invalid_manifest_is_reported_before_the_repl_starts(self):
+        source = Path(__file__).resolve().with_name("callsh.py")
+        with TemporaryDirectory() as temporary_directory:
+            directory = Path(temporary_directory)
+            script = directory / source.name
+            script.write_bytes(source.read_bytes())
+            manifest = directory / "operations.toml"
+            manifest.write_text(
+                '[operations]\n"example.echo" = ".echo"\n', encoding="utf-8"
+            )
+            result = subprocess.run(
+                [sys.executable, str(script)],
+                input="",
+                capture_output=True,
+                text=True,
+                timeout=10,
+            )
+
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(result.stdout, "")
+        self.assertIn("operation 'example.echo': invalid function path", result.stderr)
+        self.assertNotIn("Traceback", result.stderr)
 
 
 if __name__ == "__main__":

@@ -1,0 +1,3 @@
+[operations]
+"file.copy" = "callsh_file.copy"
+"file.list" = "callsh_file.list"

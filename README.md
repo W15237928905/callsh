@@ -74,25 +74,34 @@ full. Quotes keep a string together within the value part of `key=value`.
 ## Architecture
 
 ```text
-Command Input
-    |
-    v
-Parser
-    |
-    v
-Schema & Validation
-    |
-    v
-Dispatcher
-    |
-    v
-Operation Function
+operations.toml        Python Operation Functions
+       |                          |
+       v                          v
+ Registry Loader        Signature Introspection
+       |                          |
+       +------------+-------------+
+                    |
+                    v
+           Operation Registry
+                    |
+                    v
+              Shell Core
 ```
 
-The shell core in `callsh.py` parses and validates commands, then invokes
-the Python function registered for the action path. The `file` namespace
-maps to `callsh_file.py`, with `file.copy` registered as `callsh_file.copy`
-and `file.list` as `callsh_file.list`.
+`operations.toml` is the trusted local **function exposure manifest**.
+Each entry declaratively maps a Callsh action path to a Python function.
+The shell can invoke the functions explicitly exposed here.
+
+```toml
+[operations]
+"file.copy" = "callsh_file.copy"
+"file.list" = "callsh_file.list"
+```
+
+On startup, Callsh loads the manifest and inspects each registered signature.
+The signature is the **single source of truth** for parameter names, types,
+and defaults. Parameters are keyword-only and annotated as `str` or `bool`.
+A parameter without a default is required.
 
 For example, `file.copy source=a.txt destination=b.txt force=true` becomes
 this keyword-only function call after validation converts `true` to `True`.
@@ -101,9 +110,11 @@ this keyword-only function call after validation converts `true` to `True`.
 callsh_file.copy(source="a.txt", destination="b.txt", force=True)
 ```
 
-The operation functions implement the filesystem behavior and can be imported
-and called directly from Python. Their keyword-only signatures enforce named
-arguments in Python as well.
+The shell core parses, validates, and dispatches commands. The operation
+functions implement the filesystem behavior and can be called directly from
+Python. To add an operation, define a function and add its manifest entry. To
+change an operation's parameters, update its signature and implementation.
+Both changes take effect on restart with the same shell core.
 
 ## Comparison with Traditional CLI
 
@@ -120,8 +131,8 @@ prints one path per line, relative to the requested directory.
 
 ## Getting Started
 
-Run Callsh from the repository directory with Python 3.10 or newer. It uses
-the Python standard library.
+Callsh requires Python 3.11 or newer for the standard-library `tomllib` module.
+From the repository directory, run:
 
 ```sh
 python3 callsh.py
@@ -134,6 +145,8 @@ callsh> file.list path=.
 
 Press Ctrl+D at the prompt to exit on Unix-like terminals. Run the tests
 from the same directory with `python3 -m unittest -v`.
+Callsh loads the manifest next to `callsh.py`, so it can also start from another
+working directory by using the script's path.
 
 ## Examples
 

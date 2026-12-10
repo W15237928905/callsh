@@ -62,24 +62,32 @@ action.path key=value key=value
 ## 架构
 
 ```text
-Command Input
-    |
-    v
-Parser
-    |
-    v
-Schema & Validation
-    |
-    v
-Dispatcher
-    |
-    v
-Operation Function
+operations.toml        Python Operation Functions
+       |                          |
+       v                          v
+ Registry Loader        Signature Introspection
+       |                          |
+       +------------+-------------+
+                    |
+                    v
+           Operation Registry
+                    |
+                    v
+              Shell Core
 ```
 
-`callsh.py` 中的 Shell 核心负责解析和校验命令，再根据操作路径调用已注册的 Python 函数。
-`file` 命名空间对应 `callsh_file.py`，其中 `file.copy` 映射到 `callsh_file.copy`，
-`file.list` 映射到 `callsh_file.list`。
+`operations.toml` 是受信任的本地**函数暴露清单**。每条声明将一个 Callsh 操作路径映射到
+一个 Python 函数。Shell 只调用清单中显式声明的函数。
+
+```toml
+[operations]
+"file.copy" = "callsh_file.copy"
+"file.list" = "callsh_file.list"
+```
+
+Callsh 在启动时读取清单并内省各个已注册函数的签名。函数签名是参数名、类型和默认值的
+**单一事实来源**。每个参数必须是仅限关键字参数，并标注为 `str` 或 `bool`。
+没有默认值的参数为必填参数。
 
 例如，`file.copy source=a.txt destination=b.txt force=true` 经过校验后，
 `true` 被转换为 `True`，命名参数作为 Python 关键字参数传入函数。
@@ -88,8 +96,9 @@ Operation Function
 callsh_file.copy(source="a.txt", destination="b.txt", force=True)
 ```
 
-文件系统操作由这两个函数实现，可以在 Python 中直接导入并调用。
-函数签名只接受关键字参数，因此直接调用时也必须写出参数名。
+Shell 核心负责解析、校验和分发命令。文件系统操作由各函数实现，也可以从 Python 中直接调用。
+新增操作时，定义函数并添加清单条目。修改参数时，更新函数签名及对应实现。
+两种变更都在重新启动后生效，Shell 核心沿用原有的调用机制。
 
 ## 与传统命令行的比较
 
@@ -105,7 +114,8 @@ callsh_file.copy(source="a.txt", destination="b.txt", force=True)
 
 ## 快速开始
 
-在仓库根目录运行 Callsh。它需要 Python 3.10 或更高版本，使用 Python 标准库。
+Callsh 需要 Python 3.11 或更高版本，用于加载标准库中的 `tomllib` 模块。
+在仓库根目录运行以下命令。
 
 ```sh
 python3 callsh.py
@@ -117,6 +127,7 @@ callsh> file.list path=.
 ```
 
 在类 Unix 终端中，按 Ctrl+D 退出。在同一目录运行 `python3 -m unittest -v` 执行测试。
+清单位于 `callsh.py` 同目录，也可以在其他工作目录通过脚本路径启动 Callsh。
 
 ## 示例
 
